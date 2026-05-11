@@ -93,6 +93,27 @@ struct logical_block_metadata_cap {
 #define FS_IOC_GETLBMD_CAP			_IOWR(0x15, 2, struct logical_block_metadata_cap)
 #endif /* FS_IOC_GETLBMD_CAP */
 
+#ifndef IORING_REGISTER_IO_SLOT
+#define IORING_REGISTER_IO_SLOT		38
+#endif
+
+#ifndef IORING_UNREGISTER_IO_SLOT
+#define IORING_UNREGISTER_IO_SLOT	39
+#endif
+
+#ifndef IORING_SLOT_RW_WRITE
+#define IORING_SLOT_RW_WRITE		(1U << 0)
+#endif
+
+#ifndef IORING_OP_SLOT_RW
+#define IORING_OP_SLOT_RW		65
+struct io_uring_slot_reg {
+	__u32 buf_index;
+	__u32 file_index;
+	__u64 resv;
+};
+#endif
+
 enum uring_cmd_type {
 	FIO_URING_CMD_NVME = 1,
 };
@@ -139,6 +160,7 @@ struct ioring_data {
 	char *pi_attr;
 
 	int *fds;
+	int *io_slots;
 
 	struct io_sq_ring sq_ring;
 	struct io_uring_sqe *sqes;
@@ -178,6 +200,7 @@ struct ioring_options {
 	struct cmdprio_options cmdprio_options;
 	unsigned int fixedbufs;
 	unsigned int registerfiles;
+	unsigned int register_ioslots;
 	unsigned int sqpoll_thread;
 	unsigned int sqpoll_set;
 	unsigned int sqpoll_cpu;
@@ -205,6 +228,8 @@ static const int fixed_ddir_to_op[2] = {
 	IORING_OP_READ_FIXED,
 	IORING_OP_WRITE_FIXED
 };
+
+static void fio_ioring_unregister_slots(struct thread_data *td);
 
 static int fio_ioring_sqpoll_cb(void *data, unsigned long long *val)
 {
@@ -308,6 +333,16 @@ static struct fio_option options[] = {
 		.type	= FIO_OPT_STR_SET,
 		.off1	= offsetof(struct ioring_options, registerfiles),
 		.help	= "Pre-open/register files",
+		.category = FIO_OPT_C_ENGINE,
+		.group	= FIO_OPT_G_IOURING,
+	},
+	{
+		.name	= "register_ioslots",
+		.lname	= "Register io_uring I/O slots",
+		.type	= FIO_OPT_BOOL,
+		.off1	= offsetof(struct ioring_options, register_ioslots),
+		.def	= "0",
+		.help	= "Register fixed buffer/file pairs as reusable io_uring I/O slots",
 		.category = FIO_OPT_C_ENGINE,
 		.group	= FIO_OPT_G_IOURING,
 	},
@@ -501,7 +536,19 @@ static int fio_ioring_prep(struct thread_data *td, struct io_u *io_u)
 	}
 
 	if (io_u->ddir == DDIR_READ || io_u->ddir == DDIR_WRITE) {
-		if (o->fixedbufs) {
+		if (o->register_ioslots) {
+			int slot_id = ld->io_slots[io_u->index * td->o.nr_files + f->engine_pos];
+			unsigned long long buf_offset;
+
+			buf_offset = (uintptr_t) io_u->xfer_buf -
+				     (uintptr_t) ld->iovecs[io_u->index].iov_base;
+			sqe->opcode = IORING_OP_SLOT_RW;
+			sqe->flags = 0;
+			sqe->fd = -1;
+			sqe->addr = buf_offset;
+			sqe->len = io_u->xfer_buflen;
+			sqe->buf_index = slot_id;
+		} else if (o->fixedbufs) {
 			sqe->opcode = fixed_ddir_to_op[io_u->ddir];
 			sqe->addr = (unsigned long) io_u->xfer_buf;
 			sqe->len = io_u->xfer_buflen;
@@ -527,13 +574,18 @@ static int fio_ioring_prep(struct thread_data *td, struct io_u *io_u)
 		}
 		if (o->md_per_io_size)
 			fio_ioring_prep_md(td, io_u);
-		sqe->rw_flags = 0;
-		if (!td->o.odirect && o->uncached)
-			sqe->rw_flags |= RWF_DONTCACHE;
-		if (o->nowait)
-			sqe->rw_flags |= RWF_NOWAIT;
-		if (td->o.oatomic && io_u->ddir == DDIR_WRITE)
-			sqe->rw_flags |= RWF_ATOMIC;
+		if (o->register_ioslots) {
+			sqe->rw_flags = io_u->ddir == DDIR_WRITE ?
+					IORING_SLOT_RW_WRITE : 0;
+		} else {
+			sqe->rw_flags = 0;
+			if (!td->o.odirect && o->uncached)
+				sqe->rw_flags |= RWF_DONTCACHE;
+			if (o->nowait)
+				sqe->rw_flags |= RWF_NOWAIT;
+			if (td->o.oatomic && io_u->ddir == DDIR_WRITE)
+				sqe->rw_flags |= RWF_ATOMIC;
+		}
 
 		/*
 		 * Since io_uring can have a submission context (sqthread_poll)
@@ -1029,6 +1081,7 @@ static void fio_ioring_cleanup(struct thread_data *td)
 	struct ioring_data *ld = td->io_ops_data;
 
 	if (ld) {
+		fio_ioring_unregister_slots(td);
 		if (!(td->flags & TD_F_CHILD))
 			fio_ioring_unmap(ld);
 
@@ -1206,6 +1259,25 @@ retry:
 	return fio_ioring_mmap(ld, &p);
 }
 
+static int fio_ioring_register_slot(struct ioring_data *ld, unsigned int buf_index,
+				    unsigned int file_index)
+{
+	struct io_uring_slot_reg reg = {
+		.buf_index = buf_index,
+		.file_index = file_index,
+		.resv = 0,
+	};
+
+	return syscall(__NR_io_uring_register, ld->ring_fd,
+			IORING_REGISTER_IO_SLOT, &reg, 1);
+}
+
+static int fio_ioring_unregister_slot(struct ioring_data *ld, unsigned int slot_id)
+{
+	return syscall(__NR_io_uring_register, ld->ring_fd,
+			IORING_UNREGISTER_IO_SLOT, &slot_id, 1);
+}
+
 static int fio_ioring_cmd_queue_init(struct thread_data *td)
 {
 	struct ioring_data *ld = td->io_ops_data;
@@ -1330,6 +1402,54 @@ err:
 	return ret;
 }
 
+static int fio_ioring_register_slots(struct thread_data *td)
+{
+	struct ioring_data *ld = td->io_ops_data;
+	struct fio_file *f;
+	unsigned int i, j;
+
+	ld->io_slots = malloc(td->o.iodepth * td->o.nr_files * sizeof(int));
+	if (!ld->io_slots)
+		return -ENOMEM;
+
+	for (i = 0; i < td->o.iodepth * td->o.nr_files; i++)
+		ld->io_slots[i] = -1;
+
+	for_each_file(td, f, i) {
+		for (j = 0; j < td->o.iodepth; j++) {
+			int ret = fio_ioring_register_slot(ld, j, f->engine_pos);
+
+			if (ret < 0)
+				return ret;
+
+			ld->io_slots[j * td->o.nr_files + f->engine_pos] = ret;
+		}
+	}
+
+	return 0;
+}
+
+static void fio_ioring_unregister_slots(struct thread_data *td)
+{
+	struct ioring_data *ld = td->io_ops_data;
+	unsigned int nr_slots, i;
+
+	if (!ld || !ld->io_slots)
+		return;
+
+	nr_slots = td->o.iodepth * td->o.nr_files;
+	for (i = 0; i < nr_slots; i++) {
+		if (ld->io_slots[i] < 0)
+			continue;
+		if (fio_ioring_unregister_slot(ld, ld->io_slots[i]) < 0)
+			log_err("fio: failed to unregister io_uring slot %d: %s\n",
+				ld->io_slots[i], strerror(errno));
+	}
+
+	free(ld->io_slots);
+	ld->io_slots = NULL;
+}
+
 static int fio_ioring_post_init(struct thread_data *td)
 {
 	struct ioring_data *ld = td->io_ops_data;
@@ -1366,6 +1486,14 @@ static int fio_ioring_post_init(struct thread_data *td)
 		err = fio_ioring_register_files(td);
 		if (err) {
 			td_verror(td, errno, "ioring_register_files");
+			return 1;
+		}
+	}
+
+	if (o->register_ioslots) {
+		err = fio_ioring_register_slots(td);
+		if (err) {
+			td_verror(td, errno, "ioring_register_ioslots");
 			return 1;
 		}
 	}
@@ -1414,6 +1542,11 @@ static int fio_ioring_cmd_post_init(struct thread_data *td)
 			td_verror(td, errno, "ioring_register_files");
 			return 1;
 		}
+	}
+
+	if (o->register_ioslots) {
+		td_verror(td, EINVAL, "ioring_register_ioslots");
+		return 1;
 	}
 
 	return 0;
@@ -1482,6 +1615,25 @@ static int fio_ioring_init(struct thread_data *td)
 		log_err("fio: io_uring registered files require nr_files to "
 			"be identical to open_files\n");
 		return 1;
+	}
+
+	if (o->register_ioslots) {
+		if (!td->o.odirect) {
+			log_err("fio: register_ioslots requires direct=1\n");
+			return 1;
+		}
+		if (!o->fixedbufs || !o->registerfiles) {
+			log_err("fio: register_ioslots requires fixedbufs=1 and registerfiles=1\n");
+			return 1;
+		}
+		if (o->md_per_io_size) {
+			log_err("fio: register_ioslots is not compatible with metadata buffers\n");
+			return 1;
+		}
+		if (o->nowait || o->uncached || td->o.oatomic) {
+			log_err("fio: register_ioslots is not compatible with nowait, uncached, or atomic writes\n");
+			return 1;
+		}
 	}
 
 	ld = calloc(1, sizeof(*ld));
@@ -1715,6 +1867,12 @@ static int fio_ioring_open_file(struct thread_data *td, struct fio_file *f)
 {
 	struct ioring_data *ld = td->io_ops_data;
 	struct ioring_options *o = td->eo;
+
+	if (o->register_ioslots && f->filetype != FIO_TYPE_BLOCK) {
+		log_err("%s: register_ioslots requires a block device target\n",
+			f->file_name);
+		return 1;
+	}
 
 	if (o->md_per_io_size) {
 		/*

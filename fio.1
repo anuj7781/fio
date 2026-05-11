@@ -2333,6 +2333,15 @@ This avoids the overhead of managing file counts in the kernel, making the
 submission and completion part more lightweight. Required for the below
 sqthread_poll option.
 .TP
+.BI (io_uring)register_ioslots \fR=\fPbool
+Enable Jens Axboe's experimental io_uring I/O slot interface. fio registers
+one slot for each fixed-buffer and registered-file pair and then submits reads
+and writes with IORING_OP_SLOT_RW. This option requires direct=1, fixedbufs,
+registerfiles, and block-device targets. It is only supported by the io_uring
+engine, not io_uring_cmd, and it is incompatible with md_per_io_size,
+nowait=1, uncached=1, and atomic writes. The kernel must include Jens's I/O
+slot series.
+.TP
 .BI (io_uring,io_uring_cmd,xnvme)sqthread_poll
 Normally fio will submit IO by issuing a system call to notify the kernel of
 available items in the SQ ring. If this option is set, the act of submitting IO

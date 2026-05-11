@@ -2546,6 +2546,26 @@ with the caveat that when used on the command line, they must come after the
 	making the submission and completion part more lightweight. Required
 	for the below :option:`sqthread_poll` option.
 
+.. option:: register_ioslots=bool : [io_uring]
+
+	Enable Jens Axboe's experimental ``io_uring`` I/O slot interface.
+	fio registers one slot for each ``(fixed buffer, registered file)``
+	pair and then submits reads and writes with ``IORING_OP_SLOT_RW``.
+	This reduces per-I/O setup overhead for repeated direct block-device
+	I/O.
+
+	This option requires:
+
+	* :option:`direct=1 <direct>`
+	* :option:`fixedbufs`
+	* :option:`registerfiles`
+	* block-device targets
+
+	It is only supported by the ``io_uring`` engine, not
+	``io_uring_cmd``. It is also incompatible with ``md_per_io_size``,
+	``nowait=1``, ``uncached=1``, and atomic writes. The kernel must
+	include Jens's I/O slot series.
+
 .. option:: sqthread_poll : [io_uring] [io_uring_cmd] [xnvme]
 
 	Normally fio will submit IO by issuing a system call to notify the

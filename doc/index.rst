@@ -15,6 +15,7 @@ Contents:
    :numbered:
 
 	fio - Flexible I/O tester |version| <fio_doc>
+	io_uring I/O slots <io_uring_io_slots>
 
 
 Indices and tables
@@ -22,4 +23,3 @@ Indices and tables
 
 * :ref:`genindex`
 * :ref:`search`
-
