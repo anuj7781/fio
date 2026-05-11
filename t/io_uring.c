@@ -39,6 +39,27 @@
 #include "../os/linux/io_uring.h"
 #include "../engines/nvme.h"
 
+#ifndef IORING_REGISTER_IO_SLOT
+#define IORING_REGISTER_IO_SLOT		38
+#endif
+
+#ifndef IORING_UNREGISTER_IO_SLOT
+#define IORING_UNREGISTER_IO_SLOT	39
+#endif
+
+#ifndef IORING_SLOT_RW_WRITE
+#define IORING_SLOT_RW_WRITE		(1U << 0)
+#endif
+
+#ifndef IORING_OP_SLOT_RW
+#define IORING_OP_SLOT_RW		65
+struct io_uring_slot_reg {
+	__u32 buf_index;
+	__u32 file_index;
+	__u64 resv;
+};
+#endif
+
 struct io_sq_ring {
 	unsigned *head;
 	unsigned *tail;
@@ -74,6 +95,7 @@ struct file {
 	unsigned int lba_shift;	/* lba_shift field required for nvme-passthrough */
 	int real_fd;
 	int fixed_fd;
+	int slot_id;
 	int fileno;
 };
 
@@ -149,6 +171,7 @@ static int numa_placement = 0;	/* set to node of device */
 static int vectored = 0;	/* use vectored IO */
 static int pt = 0;		/* passthrough I/O or not */
 static int restriction = 0;	/* for testing restriction filter */
+static int use_io_slots = 0;	/* use io_uring I/O slots */
 
 static unsigned long tsc_rate;
 
@@ -426,6 +449,38 @@ static int io_uring_register_files(struct submitter *s)
 			IORING_REGISTER_FILES, s->fds, s->nr_files);
 }
 
+static int io_uring_register_slot(struct submitter *s, struct file *f)
+{
+	struct io_uring_slot_reg reg = {
+		.buf_index = 0,
+		.file_index = f->fixed_fd,
+		.resv = 0,
+	};
+	int ret;
+
+	ret = syscall(__NR_io_uring_register, s->ring_fd,
+			IORING_REGISTER_IO_SLOT, &reg, 1);
+	if (ret >= 0)
+		f->slot_id = ret;
+	return ret;
+}
+
+static void io_uring_unregister_slots(struct submitter *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->nr_files; i++) {
+		struct file *f = &s->files[i];
+
+		if (f->slot_id < 0)
+			continue;
+		if (syscall(__NR_io_uring_register, s->ring_fd,
+			    IORING_UNREGISTER_IO_SLOT, &f->slot_id, 1) < 0)
+			perror("io_uring_unregister_slot");
+		f->slot_id = -1;
+	}
+}
+
 static int io_uring_setup(unsigned entries, struct io_uring_params *p)
 {
 	int ret;
@@ -551,7 +606,16 @@ static void init_io(struct submitter *s, unsigned index)
 		sqe->flags = 0;
 		sqe->fd = f->real_fd;
 	}
-	if (fixedbufs) {
+	if (use_io_slots) {
+		sqe->opcode = IORING_OP_SLOT_RW;
+		sqe->fd = -1;
+		sqe->flags = 0;
+		sqe->addr = (unsigned long) ((uintptr_t) s->iovecs[index].iov_base -
+					(uintptr_t) s->iovecs[0].iov_base);
+		sqe->len = bs;
+		sqe->buf_index = f->slot_id;
+		sqe->rw_flags = 0;
+	} else if (fixedbufs) {
 		sqe->opcode = IORING_OP_READ_FIXED;
 		sqe->addr = (unsigned long) s->iovecs[index].iov_base;
 		sqe->len = bs;
@@ -659,6 +723,10 @@ static int get_file_size(struct file *f)
 
 	if (fstat(f->real_fd, &st) < 0)
 		return -1;
+	if (use_io_slots && !S_ISBLK(st.st_mode)) {
+		fprintf(stderr, "io-slots requires block-device files\n");
+		return -1;
+	}
 	if (pt) {
 		__u64 nlba;
 		__u32 lbs;
@@ -886,29 +954,40 @@ static int setup_aio(struct submitter *s)
 
 static int io_uring_register_restrictions(struct submitter *s)
 {
-	struct io_uring_restriction res[8] = { };
+	struct io_uring_restriction res[12] = { };
+	unsigned int nr = 0;
 	int ret;
 
-	res[0].opcode = IORING_RESTRICTION_SQE_OP;
-	res[0].sqe_op = IORING_OP_NOP;
-	res[1].opcode = IORING_RESTRICTION_SQE_OP;
-	res[1].sqe_op = IORING_OP_READ;
-	res[2].opcode = IORING_RESTRICTION_SQE_OP;
-	res[2].sqe_op = IORING_OP_READV;
-	res[3].opcode = IORING_RESTRICTION_SQE_OP;
-	res[3].sqe_op = IORING_OP_READ_FIXED;
+	res[nr].opcode = IORING_RESTRICTION_SQE_OP;
+	res[nr++].sqe_op = IORING_OP_NOP;
+	res[nr].opcode = IORING_RESTRICTION_SQE_OP;
+	res[nr++].sqe_op = IORING_OP_READ;
+	res[nr].opcode = IORING_RESTRICTION_SQE_OP;
+	res[nr++].sqe_op = IORING_OP_READV;
+	res[nr].opcode = IORING_RESTRICTION_SQE_OP;
+	res[nr++].sqe_op = IORING_OP_READ_FIXED;
+	if (use_io_slots) {
+		res[nr].opcode = IORING_RESTRICTION_SQE_OP;
+		res[nr++].sqe_op = IORING_OP_SLOT_RW;
+	}
 
-	res[4].opcode = IORING_RESTRICTION_REGISTER_OP;
-	res[4].sqe_op = IORING_REGISTER_BUFFERS;
-	res[5].opcode = IORING_RESTRICTION_REGISTER_OP;
-	res[5].sqe_op = IORING_REGISTER_ENABLE_RINGS;
-	res[6].opcode = IORING_RESTRICTION_REGISTER_OP;
-	res[6].sqe_op = IORING_REGISTER_RING_FDS;
-	res[7].opcode = IORING_RESTRICTION_REGISTER_OP;
-	res[7].sqe_op = IORING_REGISTER_FILES;
+	res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+	res[nr++].sqe_op = IORING_REGISTER_BUFFERS;
+	res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+	res[nr++].sqe_op = IORING_REGISTER_ENABLE_RINGS;
+	res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+	res[nr++].sqe_op = IORING_REGISTER_RING_FDS;
+	res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+	res[nr++].sqe_op = IORING_REGISTER_FILES;
+	if (use_io_slots) {
+		res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+		res[nr++].sqe_op = IORING_REGISTER_IO_SLOT;
+		res[nr].opcode = IORING_RESTRICTION_REGISTER_OP;
+		res[nr++].sqe_op = IORING_UNREGISTER_IO_SLOT;
+	}
 
 	ret = syscall(__NR_io_uring_register, s->ring_fd,
-			IORING_REGISTER_RESTRICTIONS, res, 8);
+			IORING_REGISTER_RESTRICTIONS, res, nr);
 	if (ret) {
 		fprintf(stderr, "IORING_REGISTER_RESTRICTIONS: %d\n", ret);
 		return ret;
@@ -980,6 +1059,16 @@ static int setup_ring(struct submitter *s)
 		if (ret < 0) {
 			perror("io_uring_register_files");
 			return 1;
+		}
+	}
+
+	if (use_io_slots) {
+		for (i = 0; i < s->nr_files; i++) {
+			ret = io_uring_register_slot(s, &s->files[i]);
+			if (ret < 0) {
+				perror("io_uring_register_slot");
+				return 1;
+			}
 		}
 	}
 
@@ -1417,6 +1506,8 @@ submit:
 		}
 	} while (!s->finish);
 
+	if (use_io_slots)
+		io_uring_unregister_slots(s);
 	if (register_ring)
 		io_uring_unregister_ring(s);
 
@@ -1543,6 +1634,7 @@ static void usage(char *argv, int status)
 		" -p <bool> : Polled IO, default %d\n"
 		" -B <bool> : Fixed buffers, default %d\n"
 		" -F <bool> : Register files, default %d\n"
+		" -I <bool> : Use io_uring I/O slots, default %d\n"
 		" -n <int>  : Number of threads, default %d\n"
 		" -O <bool> : Use O_DIRECT, default %d\n"
 		" -N <bool> : Perform just no-op requests, default %d\n"
@@ -1558,7 +1650,7 @@ static void usage(char *argv, int status)
 		" -e <bool> : Set restriction filter on opcodes %d\n"
 		" -u <bool> : Use nvme-passthrough I/O, default %d\n",
 		argv, DEPTH, BATCH_SUBMIT, BATCH_COMPLETE, BS, polled,
-		fixedbufs, register_files, nthreads, !buffered, do_nop,
+		fixedbufs, register_files, use_io_slots, nthreads, !buffered, do_nop,
 		stats, runtime == 0 ? "unlimited" : runtime_str, random_io, aio,
 		use_sync, register_ring, numa_placement, vectored, restriction,
 		pt);
@@ -1620,7 +1712,7 @@ int main(int argc, char *argv[])
 	if (!do_nop && argc < 2)
 		usage(argv[0], 1);
 
-	while ((opt = getopt(argc, argv, "e:d:s:c:b:p:B:F:n:N:O:t:T:a:r:D:R:X:S:P:V:u:h?")) != -1) {
+	while ((opt = getopt(argc, argv, "e:d:s:c:b:p:B:F:I:n:N:O:t:T:a:r:D:R:X:S:P:V:u:h?")) != -1) {
 		switch (opt) {
 		case 'a':
 			aio = !!atoi(optarg);
@@ -1649,6 +1741,9 @@ int main(int argc, char *argv[])
 			break;
 		case 'F':
 			register_files = !!atoi(optarg);
+			break;
+		case 'I':
+			use_io_slots = !!atoi(optarg);
 			break;
 		case 'n':
 			nthreads = atoi(optarg);
@@ -1718,6 +1813,17 @@ int main(int argc, char *argv[])
 	if (stats)
 		read_tsc_rate();
 
+	if (use_io_slots) {
+		if (!fixedbufs || !register_files) {
+			fprintf(stderr, "io-slots requires fixed buffers and registered files\n");
+			return 1;
+		}
+		if (buffered || aio || use_sync || do_nop || pt || vectored) {
+			fprintf(stderr, "io-slots is incompatible with buffered, aio, sync, nop, passthrough, and vectored modes\n");
+			return 1;
+		}
+	}
+
 	if (batch_complete > depth)
 		batch_complete = depth;
 	if (batch_submit > depth)
@@ -1756,6 +1862,7 @@ int main(int argc, char *argv[])
 		int k, limit;
 
 		memset(&f, 0, sizeof(f));
+		f.slot_id = -1;
 
 		fd = open(argv[i], flags);
 		if (fd < 0) {
