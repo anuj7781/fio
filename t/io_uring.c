@@ -95,7 +95,6 @@ struct file {
 	unsigned int lba_shift;	/* lba_shift field required for nvme-passthrough */
 	int real_fd;
 	int fixed_fd;
-	int slot_id;
 	int fileno;
 };
 
@@ -135,6 +134,8 @@ struct submitter {
 	int numa_node;
 	int per_file_depth;
 	const char *filename;
+
+	int *io_slots;
 
 	struct file files[MAX_FDS];
 	unsigned nr_files;
@@ -424,14 +425,8 @@ static int io_uring_register_buffers(struct submitter *s)
 {
 	int ret;
 
-	/*
-	 * All iovecs are filled in case of readv, but it's all contig
-	 * from vec0. Just register a single buffer for all buffers.
-	 */
-	s->iovecs[0].iov_len = bs * roundup_pow2(depth);
 	ret = syscall(__NR_io_uring_register, s->ring_fd,
-			IORING_REGISTER_BUFFERS, s->iovecs, 1);
-	s->iovecs[0].iov_len = bs;
+			IORING_REGISTER_BUFFERS, s->iovecs, roundup_pow2(depth));
 	return ret;
 }
 
@@ -449,36 +444,33 @@ static int io_uring_register_files(struct submitter *s)
 			IORING_REGISTER_FILES, s->fds, s->nr_files);
 }
 
-static int io_uring_register_slot(struct submitter *s, struct file *f)
+static int io_uring_register_slot(struct submitter *s, unsigned int buf_index,
+				  unsigned int file_index)
 {
 	struct io_uring_slot_reg reg = {
-		.buf_index = 0,
-		.file_index = f->fixed_fd,
+		.buf_index = buf_index,
+		.file_index = file_index,
 		.resv = 0,
 	};
-	int ret;
 
-	ret = syscall(__NR_io_uring_register, s->ring_fd,
+	return syscall(__NR_io_uring_register, s->ring_fd,
 			IORING_REGISTER_IO_SLOT, &reg, 1);
-	if (ret >= 0)
-		f->slot_id = ret;
-	return ret;
 }
 
 static void io_uring_unregister_slots(struct submitter *s)
 {
-	unsigned int i;
+	unsigned int i, n = roundup_pow2(depth) * s->nr_files;
 
-	for (i = 0; i < s->nr_files; i++) {
-		struct file *f = &s->files[i];
-
-		if (f->slot_id < 0)
+	for (i = 0; i < n; i++) {
+		if (s->io_slots[i] < 0)
 			continue;
 		if (syscall(__NR_io_uring_register, s->ring_fd,
-			    IORING_UNREGISTER_IO_SLOT, &f->slot_id, 1) < 0)
+			    IORING_UNREGISTER_IO_SLOT, &s->io_slots[i], 1) < 0)
 			perror("io_uring_unregister_slot");
-		f->slot_id = -1;
+		s->io_slots[i] = -1;
 	}
+	free(s->io_slots);
+	s->io_slots = NULL;
 }
 
 static int io_uring_setup(unsigned entries, struct io_uring_params *p)
@@ -610,10 +602,9 @@ static void init_io(struct submitter *s, unsigned index)
 		sqe->opcode = IORING_OP_SLOT_RW;
 		sqe->fd = -1;
 		sqe->flags = 0;
-		sqe->addr = (unsigned long) ((uintptr_t) s->iovecs[index].iov_base -
-					(uintptr_t) s->iovecs[0].iov_base);
+		sqe->addr = 0;
 		sqe->len = bs;
-		sqe->buf_index = f->slot_id;
+		sqe->buf_index = s->io_slots[index * s->nr_files + f->fileno];
 		sqe->rw_flags = 0;
 	} else if (fixedbufs) {
 		sqe->opcode = IORING_OP_READ_FIXED;
@@ -1063,11 +1054,24 @@ static int setup_ring(struct submitter *s)
 	}
 
 	if (use_io_slots) {
+		int j, n = roundup_pow2(depth);
+
+		s->io_slots = malloc(n * s->nr_files * sizeof(int));
+		if (!s->io_slots) {
+			fprintf(stderr, "io_slots alloc failed\n");
+			return 1;
+		}
+		for (j = 0; j < n * s->nr_files; j++)
+			s->io_slots[j] = -1;
+
 		for (i = 0; i < s->nr_files; i++) {
-			ret = io_uring_register_slot(s, &s->files[i]);
-			if (ret < 0) {
-				perror("io_uring_register_slot");
-				return 1;
+			for (j = 0; j < n; j++) {
+				ret = io_uring_register_slot(s, j, i);
+				if (ret < 0) {
+					perror("io_uring_register_slot");
+					return 1;
+				}
+				s->io_slots[j * s->nr_files + i] = ret;
 			}
 		}
 	}
@@ -1862,7 +1866,6 @@ int main(int argc, char *argv[])
 		int k, limit;
 
 		memset(&f, 0, sizeof(f));
-		f.slot_id = -1;
 
 		fd = open(argv[i], flags);
 		if (fd < 0) {
