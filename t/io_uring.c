@@ -38,6 +38,13 @@
 #include "../minmax.h"
 #include "../os/linux/io_uring.h"
 #include "../engines/nvme.h"
+#ifdef CONFIG_UDMABUF
+#include <linux/udmabuf.h>
+#endif
+
+#ifndef IORING_FEAT_REGBUF_TYPES
+#define IORING_FEAT_REGBUF_TYPES	(1U << 18)
+#endif
 
 struct io_sq_ring {
 	unsigned *head;
@@ -116,6 +123,9 @@ struct submitter {
 
 	void *htlb_buf;		/* pre-assigned hugetlb buffer */
 
+	void *dmabuf_base;	/* mapping of the udmabuf IO buffers */
+	int dmabuf_fd;
+
 	struct file files[MAX_FDS];
 	unsigned nr_files;
 	unsigned cur_file;
@@ -157,6 +167,7 @@ static int numa_placement = 0;	/* set to node of device */
 static int vectored = 0;	/* use vectored IO */
 static int pt = 0;		/* passthrough I/O or not */
 static int restriction = 0;	/* for testing restriction filter */
+static int use_dmabuf = 0;	/* use udmabuf backed fixed buffers */
 static struct htlb_alloc htlb;
 
 static unsigned long tsc_rate;
@@ -421,6 +432,45 @@ static int io_uring_register_buffers(struct submitter *s)
 	return ret;
 }
 
+/*
+ * A dma-buf registration is bound to the file it is used with, so register
+ * one buffer per file, all backed by the same udmabuf.
+ */
+static int io_uring_register_dmabuf(struct submitter *s)
+{
+	struct io_uring_rsrc_register reg = {
+		.nr = s->nr_files,
+		.flags = IORING_RSRC_REGISTER_SPARSE,
+	};
+	struct io_uring_regbuf_desc desc[MAX_FDS];
+	struct io_uring_rsrc_update2 up = {
+		.flags = IORING_RSRC_UPDATE_EXTENDED,
+		.data = (unsigned long) desc,
+		.nr = s->nr_files,
+	};
+	int i, ret;
+
+	ret = syscall(__NR_io_uring_register, s->ring_fd,
+			IORING_REGISTER_BUFFERS2, &reg, sizeof(reg));
+	if (ret < 0)
+		return ret;
+
+	memset(desc, 0, sizeof(desc));
+	for (i = 0; i < s->nr_files; i++) {
+		desc[i].type = IO_REGBUF_TYPE_DMABUF;
+		desc[i].dmabuf_fd = s->dmabuf_fd;
+		desc[i].target_fd = s->files[i].real_fd;
+	}
+
+	ret = syscall(__NR_io_uring_register, s->ring_fd,
+			IORING_REGISTER_BUFFERS_UPDATE, &up, sizeof(up));
+	if (ret >= 0 && ret != s->nr_files) {
+		errno = EINVAL;
+		return -1;
+	}
+	return ret < 0 ? ret : 0;
+}
+
 static int io_uring_register_files(struct submitter *s)
 {
 	int i;
@@ -565,6 +615,11 @@ static void init_io(struct submitter *s, unsigned index)
 		sqe->addr = (unsigned long) s->iovecs[index].iov_base;
 		sqe->len = bs;
 		sqe->buf_index = 0;
+		if (use_dmabuf) {
+			/* addressed by offset, in the buffer of the file */
+			sqe->addr -= (unsigned long) s->dmabuf_base;
+			sqe->buf_index = f->fileno;
+		}
 	} else if (!vectored) {
 		sqe->opcode = IORING_OP_READ;
 		sqe->addr = (unsigned long) s->iovecs[index].iov_base;
@@ -960,6 +1015,11 @@ static int setup_ring(struct submitter *s)
 	}
 	s->ring_fd = s->enter_ring_fd = fd;
 
+	if (use_dmabuf && !(p.features & IORING_FEAT_REGBUF_TYPES)) {
+		fprintf(stderr, "Kernel does not support dma-buf buffers\n");
+		return 1;
+	}
+
 	if (restriction) {
 		/* enables rings too */
 		ret = io_uring_register_restrictions(s);
@@ -969,7 +1029,13 @@ static int setup_ring(struct submitter *s)
 		}
 	}
 
-	if (fixedbufs) {
+	if (use_dmabuf) {
+		ret = io_uring_register_dmabuf(s);
+		if (ret < 0) {
+			perror("io_uring_register_dmabuf");
+			return 1;
+		}
+	} else if (fixedbufs) {
 		struct rlimit rlim;
 
 		rlim.rlim_cur = RLIM_INFINITY;
@@ -1061,6 +1127,59 @@ static void *allocate_mem(struct submitter *s, int size)
 	return buf;
 }
 
+#ifdef CONFIG_UDMABUF
+static void *allocate_dmabuf(struct submitter *s, size_t size)
+{
+	struct udmabuf_create create = { };
+	int devfd, memfd;
+	void *buf;
+
+	size = (size + t_io_uring_page_size - 1) & ~(t_io_uring_page_size - 1);
+
+	devfd = open("/dev/udmabuf", O_RDWR);
+	if (devfd < 0) {
+		perror("open /dev/udmabuf");
+		return NULL;
+	}
+	memfd = memfd_create("t-io_uring", MFD_ALLOW_SEALING);
+	if (memfd < 0 || fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0 ||
+	    ftruncate(memfd, size) < 0) {
+		perror("memfd");
+		goto err;
+	}
+
+	create.memfd = memfd;
+	create.size = size;
+	s->dmabuf_fd = ioctl(devfd, UDMABUF_CREATE, &create);
+	if (s->dmabuf_fd < 0) {
+		perror("UDMABUF_CREATE");
+		goto err;
+	}
+
+	buf = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+	if (buf == MAP_FAILED) {
+		perror("mmap");
+		close(s->dmabuf_fd);
+		goto err;
+	}
+
+	close(memfd);
+	close(devfd);
+	s->dmabuf_base = buf;
+	return buf;
+err:
+	if (memfd >= 0)
+		close(memfd);
+	close(devfd);
+	return NULL;
+}
+#else
+static void *allocate_dmabuf(struct submitter *s, size_t size)
+{
+	return NULL;
+}
+#endif
+
 static int submitter_init(struct submitter *s)
 {
 	int i, nr_batch, err;
@@ -1080,7 +1199,12 @@ static int submitter_init(struct submitter *s)
 	for (i = 0; i < MAX_FDS; i++)
 		s->files[i].fileno = i;
 
-	mem = allocate_mem(s, bs * roundup_pow2(depth));
+	if (use_dmabuf)
+		mem = allocate_dmabuf(s, bs * roundup_pow2(depth));
+	else
+		mem = allocate_mem(s, bs * roundup_pow2(depth));
+	if (!mem)
+		return -1;
 	for (i = 0, ptr = mem; i < roundup_pow2(depth); i++) {
 		s->iovecs[i].iov_base = ptr;
 		s->iovecs[i].iov_len = bs;
@@ -1106,6 +1230,8 @@ static int submitter_init(struct submitter *s)
 	if (!init_printed) {
 		printf("polled=%d, fixedbufs=%d, register_files=%d, buffered=%d, QD=%d\n", polled, fixedbufs, register_files, buffered, depth);
 		printf("%s", buf);
+		if (use_dmabuf)
+			printf("Buffers=udmabuf\n");
 		init_printed = 1;
 	}
 
@@ -1616,12 +1742,13 @@ static void usage(char *argv, int status)
 		" -V <bool> : Vectored IO, default %d\n"
 		" -e <bool> : Set restriction filter on opcodes %d\n"
 		" -u <bool> : Use nvme-passthrough I/O, default %d\n"
-		" -H <path> : Use hugetlbfs file for IO buffers\n",
+		" -H <path> : Use hugetlbfs file for IO buffers\n"
+		" -M <bool> : Use udmabuf backed dma-buf buffers, default %d\n",
 		argv, DEPTH, BATCH_SUBMIT, BATCH_COMPLETE, BS, polled,
 		fixedbufs, register_files, nthreads, !buffered, do_nop,
 		stats, runtime == 0 ? "unlimited" : runtime_str, random_io, aio,
 		use_sync, register_ring, numa_placement, vectored, restriction,
-		pt);
+		pt, use_dmabuf);
 	exit(status);
 }
 
@@ -1680,7 +1807,7 @@ int main(int argc, char *argv[])
 	if (!do_nop && argc < 2)
 		usage(argv[0], 1);
 
-	while ((opt = getopt(argc, argv, "e:d:s:c:b:p:B:F:H:n:N:O:t:T:a:r:D:R:X:S:P:V:u:h?")) != -1) {
+	while ((opt = getopt(argc, argv, "e:d:s:c:b:p:B:F:H:M:n:N:O:t:T:a:r:D:R:X:S:P:V:u:h?")) != -1) {
 		switch (opt) {
 		case 'a':
 			aio = !!atoi(optarg);
@@ -1770,12 +1897,35 @@ int main(int argc, char *argv[])
 		case 'H':
 			htlb.path = strdup(optarg);
 			break;
+		case 'M':
+#ifdef CONFIG_UDMABUF
+			use_dmabuf = !!atoi(optarg);
+#else
+			fprintf(stderr, "udmabuf not supported\n");
+			exit(1);
+#endif
+			break;
 		case 'h':
 		case '?':
 		default:
 			usage(argv[0], 0);
 			break;
 		}
+	}
+
+	if (use_dmabuf) {
+		if (aio || use_sync || do_nop || pt || vectored || buffered ||
+		    restriction || htlb.path) {
+			fprintf(stderr, "dma-buf buffers can't be used "
+				"with -a, -S, -N, -u, -V, -e, -H or -O0\n");
+			return 1;
+		}
+		if (polled) {
+			fprintf(stderr, "dma-buf buffers don't support "
+				"polled IO, use -p0\n");
+			return 1;
+		}
+		fixedbufs = 1;
 	}
 
 	if (stats)
